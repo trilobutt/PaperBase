@@ -64,6 +64,7 @@ class DedupeWorker(QThread):
         self._groups = groups
 
     def run(self) -> None:
+        self._db.require_intact()
         removed = deleted = skipped = 0
         pending_index: list[int] = []
         total = len(self._groups)

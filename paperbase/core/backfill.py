@@ -42,6 +42,7 @@ class HashBackfillWorker(QThread):
         self._stop_requested = True
 
     def run(self) -> None:
+        self._db.require_intact()
         rows = self._db.get_papers_missing_hash()
         total = len(rows)
         if not total:

@@ -16,7 +16,10 @@ from paperbase.models.paper import Paper
 
 logger = logging.getLogger(__name__)
 
-DOI_RE = re.compile(r'\b(10\.\d{4,9}/[^\s"<>{|}\\^[\]`]+)')
+# Control characters end a DOI: some PDFs carry a stray \x08 straight after the link,
+# and a DOI holding one makes httpx refuse the Crossref URL with InvalidURL, which no
+# network handler catches.
+DOI_RE = re.compile(r'\b(10\.\d{4,9}/[^\s\x00-\x1f\x7f"<>{|}\\^[\]`]+)')
 JATS_TAG_RE = re.compile(r"<[^>]+>")
 
 # Matches "ISBN", "ISBN-13", "ISBN-10", "ISBN:" etc. followed by the number.
@@ -548,6 +551,9 @@ class RateLimiter:
         self._unpaywall_lock = asyncio.Lock()
         self._last_crossref = 0.0
         self._last_unpaywall = 0.0
+        # Unpaywall asks callers to stay under 100,000 calls a day; a caller sharing one
+        # limiter across runs reads this to keep its own daily budget.
+        self.unpaywall_calls = 0
 
     async def acquire_crossref(self) -> None:
         async with self._crossref_lock:
@@ -564,3 +570,4 @@ class RateLimiter:
             if wait > 0:
                 await asyncio.sleep(wait)
             self._last_unpaywall = time.monotonic()
+            self.unpaywall_calls += 1

@@ -22,6 +22,7 @@ from paperbase.core.db import Database
 from paperbase.core.indexer import Indexer
 from paperbase.core.vectors import VectorStore
 from paperbase.ui import theme
+from paperbase.ui.fatal import DatabaseFault
 from paperbase.ui.glass import CanvasBackdrop, GlassPanel, display_font
 from paperbase.ui.main_window import MainWindow
 from paperbase.ui.settings_dialog import Settings
@@ -178,6 +179,11 @@ def main() -> None:
             sys.exit(0)
         settings.save(settings_path)
 
+    # Installed before the database opens: from here on any SQLite error, on any thread,
+    # ends the process rather than being logged and worked around.
+    fault = DatabaseFault(db_path)
+    fault.install()
+
     # Open database + indexer
     db = Database(db_path)
     db.open()
@@ -191,6 +197,7 @@ def main() -> None:
     vector_store.open()
 
     window = MainWindow(db, indexer, settings, settings_path, vector_store)
+    window.database_failed.connect(fault.fail)
     window.show()
     window.start_deferred_load()
 
@@ -198,6 +205,7 @@ def main() -> None:
     import asyncio
     loop = qasync.QEventLoop(app)
     asyncio.set_event_loop(loop)
+    fault.watch(loop)
 
     with loop:
         loop.run_forever()

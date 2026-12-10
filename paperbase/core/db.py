@@ -184,6 +184,19 @@ class Database:
         assert self._conn is not None, "Database not open"
         return self._conn
 
+    def require_intact(self) -> None:
+        """Raise sqlite3.DatabaseError unless PRAGMA quick_check passes.
+
+        Every bulk writer calls this before its first write. Corruption surfaces only when a
+        statement touches the damaged page, so a run can otherwise start on a broken file and
+        keep writing around the damage. About 1.5s at 225,000 papers on an SSD.
+        """
+        rows = [row[0] for row in self._conn_required().execute("PRAGMA quick_check(20)")]
+        if rows != ["ok"]:
+            raise sqlite3.DatabaseError(
+                "database failed its integrity check: " + "; ".join(rows)
+            )
+
     # ------------------------------------------------------------------
     # Papers
     # ------------------------------------------------------------------

@@ -101,7 +101,8 @@ paperbase/
 │   ├── collection_tree.py        # Left panel: hierarchical QTreeView
 │   ├── settings_dialog.py        # Library root, folder pattern, user email
 │   ├── categorisation_dialog.py  # Progress dialog for retroactive categorisation
-│   └── backfill_dialog.py        # Fingerprint scan progress + duplicate report
+│   ├── backfill_dialog.py        # Fingerprint scan progress + duplicate report
+│   └── fatal.py                  # DatabaseFault: any SQLite error ends the application
 ├── core/
 │   ├── db.py          # SQLite schema + all CRUD; no ORM
 │   ├── indexer.py     # Tantivy: build, incremental update, search
@@ -592,7 +593,14 @@ them, one accent hue per region. Tokens live as module constants in `paperbase/u
 
 - Network (`httpx`): catch `httpx.HTTPError`, log, set `needs_review=True`, continue.
 - PDF (`fitz.open`): catch all exceptions, log, skip item, report as "failed" in import summary.
-- SQLite: fatal — raise, show error dialog, never silently corrupt.
+- SQLite: fatal, everywhere. A broad `except Exception` that can wrap a database call puts
+  `except sqlite3.DatabaseError: raise` ahead of it (caught per item, one corrupt index
+  once failed 2,077 imports in a row and orphaned each one's PDF). Every bulk worker calls
+  `Database.require_intact()` (`PRAGMA quick_check`, ~1.5s) before its first write.
+  `ImportWorker` reports a fault as `database_failed`, never `run_failed`, and writes nothing
+  after it, flush included; `import_alerts.py` then stops without recording the chunk. In the
+  GUI, `ui/fatal.py`'s `DatabaseFault` takes it from `sys.excepthook` (any thread), the
+  qasync loop's exception handler, or that signal, shows one dialog and `os._exit`s.
 - Worker → UI: Qt signals only.
 
 ---
@@ -644,11 +652,14 @@ all 5, and `tools/check_phase5.py` counts every one of those calls.
 **Tantivy `commit()` can fail transiently on Windows** with
 `ValueError: An IO error occurred: 'Access is denied. (os error 5)'`, reproducible at roughly
 1 run in 25 with frequent commits (segment files touched by another handle, typically a
-virus scanner). It is not caught anywhere, so it aborts an import run mid-flush, and the
-batch's papers are then in the database but absent from the index with nothing to retry them:
-the state lines were never written, and on a redo the content-hash check classes them as
-duplicates. Unfixed; a bounded retry inside `Indexer.commit` is the obvious remedy and is its
-own piece of work.
+virus scanner holding `meta.json` while tantivy renames over it). The documents survive a
+failed commit, so `Indexer.commit` retries with backoff (`_COMMIT_RETRY_DELAYS`, about 15s)
+before raising. If it still fails, `_flush_pending` rolls the writer back, re-buffers the
+batch and stops the run; `_run_async` cancels the other workers before the HTTP client
+closes (left running, they fail every queued item against the closed client), and
+`ImportWorker.run` logs the exception and emits `run_failed` rather than letting it leave
+`QThread.run`, which in PyQt6 is a silent `qFatal`. A paper whose text tantivy cannot encode
+(lone surrogates from XMP) is logged and skipped, never allowed to sink its batch.
 
 **PyQt6 breaks torch unless the C++ runtime is pinned first.** The PyQt6 wheel bundles
 MSVC 14.26 `msvcp140.dll` in `Qt6/bin`; once Qt loads it, torch's `c10.dll` binds to it

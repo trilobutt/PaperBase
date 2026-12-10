@@ -23,6 +23,7 @@ MAX_LOG_LINES = 20
 class ImportDialog(QDialog):
     import_finished = pyqtSignal()
     settings_changed = pyqtSignal()
+    database_failed = pyqtSignal(str)   # forwarded from the worker; fatal to the application
 
     def __init__(
         self,
@@ -262,6 +263,7 @@ class ImportDialog(QDialog):
             lambda label, reason: self._on_log(f"FAILED {label}: {reason}")
         )
         self._worker.finished_all.connect(self._on_finished)
+        self._worker.database_failed.connect(self.database_failed)
 
         self._start_btn.setEnabled(False)
         self._pause_btn.setEnabled(True)

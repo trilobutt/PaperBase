@@ -3,7 +3,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSlot
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton,
     QSizePolicy, QSplitter, QVBoxLayout, QWidget,
@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 
 class MainWindow(QMainWindow):
+    database_failed = pyqtSignal(str)   # main.py hands it to DatabaseFault
+
     def __init__(
         self,
         db: Database,
@@ -265,6 +267,7 @@ class MainWindow(QMainWindow):
                 parent=self,
             )
             self._import_dialog.import_finished.connect(self.refresh_all)
+            self._import_dialog.database_failed.connect(self.database_failed)
             self._import_dialog.settings_changed.connect(
                 lambda: self._settings.save(self._settings_path)
             )

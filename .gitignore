@@ -35,3 +35,6 @@ desktop.ini
 .idea/
 *.suo
 *.user
+
+# Citation-alert harvest output
+alert_harvest/

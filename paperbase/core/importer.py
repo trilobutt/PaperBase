@@ -7,11 +7,17 @@ Signals emitted on the Qt main thread via Qt signal machinery:
   item_failed(label: str, reason: str)
   progress(done: int, total: int, succeeded: int, needs_review: int, failed: int)
   log_message(text: str)
+  run_failed(reason: str)
+  database_failed(reason: str)
   finished()
+
+A sqlite3.DatabaseError is never caught per item: it ends the run at once with
+database_failed, and nothing further is written to the database, the index or the state file.
 """
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,6 +64,8 @@ class ImportWorker(QThread):
     item_failed    = pyqtSignal(str, str)           # label, reason
     progress       = pyqtSignal(int, int, int, int, int, int)  # done,total,ok,review,fail,dupes
     log_message    = pyqtSignal(str)
+    run_failed     = pyqtSignal(str)                # the run stopped on an unexpected error
+    database_failed = pyqtSignal(str)               # SQLite raised; the run stopped, writing nothing more
     finished_all   = pyqtSignal()
 
     def __init__(
@@ -73,6 +81,7 @@ class ImportWorker(QThread):
         secondary_dest: Optional[Path] = None,
         categoriser: Optional[EmbeddingCategoriser] = None,
         vector_store: Optional[VectorStore] = None,
+        rate_limiter: Optional[RateLimiter] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -87,6 +96,9 @@ class ImportWorker(QThread):
         self._secondary_dest = secondary_dest
         self._categoriser = categoriser
         self._vector_store = vector_store
+        # Supplied by a caller that runs many workers in sequence and must keep one
+        # account of API calls across them; otherwise each run gets its own.
+        self._rate_limiter = rate_limiter
         self._pause_requested = False
         self._stop_requested = False
         self._tmp_dir = library_root / "tmp"
@@ -164,9 +176,24 @@ class ImportWorker(QThread):
             self._pending = []
             self._pending_bytes = 0
             self._apply_categorisation_batch([p for p, _ in batch])
-            for paper, fulltext in batch:
-                self._indexer.add_document(paper, fulltext)
-            self._indexer.commit()
+            try:
+                for paper, fulltext in batch:
+                    try:
+                        self._indexer.add_document(paper, fulltext)
+                    except UnicodeEncodeError:
+                        # Lone surrogates from a PDF's XMP fail tantivy's UTF-8 encode. One
+                        # such paper goes unindexed rather than taking its batch with it.
+                        logger.exception("Paper %s could not be indexed", paper.id)
+                self._indexer.commit()
+            except Exception:
+                # The batch goes back in the buffer whole, its documents out of the writer,
+                # so a later flush indexes it once rather than never or twice; the state
+                # lines below stay unwritten, since none of these items is durable yet.
+                self._indexer.rollback()
+                self._pending = batch + self._pending
+                self._pending_bytes = sum(len(text) for _, text in self._pending)
+                self._stop_requested = True
+                raise
             if self._vector_store is not None:
                 self._vector_store.flush()
 
@@ -193,6 +220,8 @@ class ImportWorker(QThread):
             results = self._categoriser.categorise_papers(
                 papers, self._db, vector_store=self._vector_store
             )
+        except sqlite3.DatabaseError:
+            raise
         except Exception as e:
             logger.warning("Auto-categorisation failed for a batch of %d: %s", len(papers), e)
             return
@@ -210,6 +239,8 @@ class ImportWorker(QThread):
                 paper.taxa = new_taxa
                 try:
                     self._db.update_paper(paper)
+                except sqlite3.DatabaseError:
+                    raise
                 except Exception as e:
                     logger.warning("Writing categorisation for paper %s failed: %s",
                                    paper.id, e)
@@ -231,12 +262,23 @@ class ImportWorker(QThread):
         asyncio.set_event_loop(loop)
         try:
             loop.run_until_complete(self._run_async())
+        except sqlite3.DatabaseError as e:
+            # Its own signal so a caller can tell this from a transient abort: retrying a run
+            # against a database that has just failed would write more into the damage.
+            logger.critical("Import run stopped on a database fault", exc_info=True)
+            self.database_failed.emit(f"{type(e).__name__}: {e}")
+        except Exception as e:
+            # An exception escaping QThread.run is a qFatal in PyQt6: the process dies with
+            # nothing logged. Log it, report it, and end the run like any other.
+            logger.exception("Import run aborted")
+            self.run_failed.emit(f"{type(e).__name__}: {e}")
         finally:
             loop.close()
         self.finished_all.emit()
 
     async def _run_async(self) -> None:
-        rate_limiter = RateLimiter()
+        self._db.require_intact()
+        rate_limiter = self._rate_limiter or RateLimiter()
         processed = self._load_state()
         if processed:
             # Collapse a legacy whole-set state file into the append-only format once.
@@ -282,10 +324,25 @@ class ImportWorker(QThread):
                 asyncio.create_task(self._worker(queue, client, rate_limiter))
                 for _ in range(_MAX_CONCURRENT_ITEMS)
             ]
+            db_fault = False
             try:
                 await asyncio.gather(*workers)
+            except BaseException as e:
+                # gather lets the other workers run on. Left alone they would keep pulling
+                # items against a client about to close and fail every one of them in a
+                # burst, so they are cancelled, and their in-flight items left unsettled.
+                db_fault = isinstance(e, sqlite3.DatabaseError)
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
             finally:
-                self._flush_pending()
+                # After a database fault the buffered batch is dropped unflushed: flushing
+                # writes categorisation back to the database. Its rows are in the database
+                # but not the index or the state file, so a later run counts them as
+                # already held.
+                if not db_fault:
+                    self._flush_pending()
 
         if self._skipped:
             self.log_message.emit(
@@ -328,6 +385,10 @@ class ImportWorker(QThread):
                 ok, nr, is_dupe = await self._import_doi(item, rl, client)
             else:  # urls
                 ok, nr, is_dupe = await self._import_url(item, rl, client)
+        except sqlite3.DatabaseError:
+            # Never a per-item failure. Caught here, a corrupt database failed 2,077 items
+            # in a row over two hours, each one leaving its placed PDF without a row.
+            raise
         except Exception as e:
             logger.exception("Unexpected error importing %s", item)
             self.item_failed.emit(item, str(e))
@@ -346,7 +407,10 @@ class ImportWorker(QThread):
         self._done += 1
         self._worked += 1
 
-        if (len(self._pending) >= INDEX_COMMIT_INTERVAL
+        # Once a run is stopping, the closing flush in _run_async takes what is buffered;
+        # after a refused commit that also spares each in-flight worker its own retry round.
+        if not self._stop_requested and (
+                len(self._pending) >= INDEX_COMMIT_INTERVAL
                 or self._pending_bytes >= _PENDING_TEXT_LIMIT):
             self._flush_pending()
 
@@ -631,7 +695,7 @@ class ImportWorker(QThread):
                 self.item_finished.emit(url, True, paper.needs_review)
                 return True, paper.needs_review, False
 
-            self.item_failed.emit(url, "no_oa_pdf")
+            self.item_failed.emit(url, dl.reason)
             return False, False, False
 
         self.item_failed.emit(url, "no_doi_no_pdf")

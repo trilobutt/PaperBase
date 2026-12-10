@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -11,6 +12,8 @@ from paperbase.models.search_result import SearchResult
 logger = logging.getLogger(__name__)
 
 SNIPPET_MAX_CHARS = 300
+# Seconds between commit attempts; about 15s in all covers a scanner's hold on a file.
+_COMMIT_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0)
 
 # Splits a query into clauses: quoted phrases, "field:[range]" tokens, or bare
 # whitespace-separated words — mirrors what Tantivy's own parser treats as one unit.
@@ -87,9 +90,31 @@ class Indexer:
         self._writer.add_document(doc)
 
     def commit(self) -> None:
+        """Commit, retrying a failure up to _COMMIT_RETRY_DELAYS times before raising.
+
+        On Windows a commit fails now and then with "Access is denied. (os error 5)" when
+        another handle (typically a virus scanner) holds meta.json as tantivy renames over
+        it. The documents stay in the writer through a failed commit, so retrying once the
+        handle is gone commits all of them. tantivy-py raises plain ValueError for every
+        IO error, so the type cannot tell transient from permanent; a permanent fault costs
+        the backoff, then raises as before.
+        """
         self._ensure_writer()
-        if self._writer:
-            self._writer.commit()
+        assert self._writer is not None
+        for delay in (*_COMMIT_RETRY_DELAYS, None):
+            try:
+                self._writer.commit()
+                return
+            except ValueError as e:
+                if delay is None:
+                    raise
+                logger.warning("Index commit failed (%s); retrying in %.1fs", e, delay)
+                time.sleep(delay)
+
+    def rollback(self) -> None:
+        """Discard every document added since the last successful commit."""
+        if self._writer is not None:
+            self._writer.rollback()
 
     def delete_document(self, paper_id: int) -> None:
         self._ensure_open()

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -703,6 +704,8 @@ class PaperDetail(QWidget):
                     except Exception as scrape_err:
                         logger.debug("Abstract scrape fallback failed for %s: %s", doi, scrape_err)
                 self._apply_lookup_result(paper)
+        except sqlite3.DatabaseError:
+            raise  # writing the result failed: DatabaseFault ends the application
         except Exception as e:
             logger.error("DOI lookup failed: %s", e)
         finally:
@@ -721,6 +724,8 @@ class PaperDetail(QWidget):
                     logger.warning("ISBN lookup returned no result for %s", isbn)
                     return
                 self._apply_lookup_result(paper)
+        except sqlite3.DatabaseError:
+            raise  # writing the result failed: DatabaseFault ends the application
         except Exception as e:
             logger.error("ISBN lookup failed: %s", e)
         finally:

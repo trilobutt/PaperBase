@@ -13,6 +13,7 @@ load_model(). If the model cannot be loaded, for any reason, the categoriser rec
 and carries on without it: collections wait, while keywords and taxa still run.
 """
 import logging
+import sqlite3
 import threading
 import time
 from typing import Optional
@@ -331,6 +332,8 @@ def _resolve_collections(
                     col_id = db.insert_collection(
                         Collection(id=None, name=path[depth - 1], parent_id=parent_id)
                     )
+                except sqlite3.DatabaseError:
+                    raise  # a database fault is fatal, never one collection's failure
                 except Exception as e:
                     logger.error("Failed to create collection '%s': %s", " > ".join(prefix), e)
                     break
@@ -401,6 +404,7 @@ class CategorizationWorker(QThread):
         self._pause_requested = False
 
     def run(self) -> None:
+        self._db.require_intact()
         self.log_message.emit("Loading embedding model…")
         self._categoriser.load_model()
         if not self._categoriser.is_loaded:

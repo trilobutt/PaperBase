@@ -8,11 +8,10 @@ from typing import Optional
 import httpx
 from bs4 import BeautifulSoup
 
+from paperbase.core.metadata import DOI_RE
 from paperbase.models.paper import Paper
 
 logger = logging.getLogger(__name__)
-
-DOI_RE = re.compile(r"(10\.\d{4,9}/[^\s\"<>{|}\\^[\]`]+)")
 PAYWALLED_KEYWORDS = {"login", "sso", "auth", "signin", "access"}
 
 _BROWSER_UA = "Mozilla/5.0 (compatible; PaperBase/1.0)"

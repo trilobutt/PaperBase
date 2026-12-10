@@ -8,12 +8,22 @@ from paperbase.models.paper import Paper
 logger = logging.getLogger(__name__)
 
 _ILLEGAL_CHARS_RE = re.compile(r'[/:*?"<>|\\]')
+# Crossref titles carry JATS markup (<i>, <sub>) and the line breaks of the XML they came
+# from; Windows rejects control characters in a name outright.
+_MARKUP_RE = re.compile(r"</?[a-zA-Z][\w:.-]*[^<>]*>")
+_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]+")
 
 
 def _fs_safe(s: str, max_len: int = 80) -> str:
-    """Strip filesystem-illegal characters and truncate."""
+    """Strip markup and filesystem-illegal characters, collapse whitespace, and truncate.
+
+    Trailing dots and spaces go too: Windows drops them from a name silently, so the path
+    written and the path recorded would differ.
+    """
+    s = _MARKUP_RE.sub("", s)
+    s = _SPACE_RE.sub(" ", s)
     s = _ILLEGAL_CHARS_RE.sub("_", s)
-    return s[:max_len].strip()
+    return s[:max_len].strip().rstrip(". ")
 
 
 def _authors_short(authors: list[str]) -> str:
@@ -27,9 +37,7 @@ def _authors_short(authors: list[str]) -> str:
 
 
 def _journal_safe(journal: str) -> str:
-    if not journal.strip():
-        return "Unsorted"
-    return _fs_safe(journal)
+    return _fs_safe(journal) or "Unsorted"
 
 
 DEFAULT_PATTERN = "{journal}/{year}/{author} ({year}) {title}.pdf"
