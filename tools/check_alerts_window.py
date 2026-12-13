@@ -12,12 +12,13 @@ import os
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from PyQt6.QtWidgets import QApplication, QTableWidget
+from PyQt6.QtWidgets import QApplication, QGroupBox, QTableWidget
 
 import paperbase  # noqa: F401  (pins the C++ runtime before PyQt6 loads)
 from paperbase.core.alert_ledger import AlertLedger
@@ -27,7 +28,7 @@ from paperbase.core.indexer import Indexer
 from paperbase.core.vectors import VectorStore
 from paperbase.ui import alerts_dialog, theme
 from paperbase.ui.main_window import MainWindow
-from paperbase.ui.settings_dialog import Settings
+from paperbase.ui.settings_dialog import Settings, SettingsDialog
 
 
 def _no_password() -> str:
@@ -54,9 +55,13 @@ def main() -> int:
         store.open()
         ledger = AlertLedger(data / "alerts.db")
         ledger.open()
+        # Failed a day ago, so the run's 90-day retry never returns it to the queue and
+        # nothing here reaches Unpaywall, whatever date the check runs on.
+        failed_at = (datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds")
         ledger.conn.execute(
             "INSERT INTO queue (item, mode, status, reason, at, attempts) VALUES "
-            "('10.1/x', 'dois', 'failed', 'no_oa_pdf', '2026-12-05T09:00:00+00:00', 1)"
+            "('10.1/x', 'dois', 'failed', 'no_oa_pdf', ?, 1)",
+            (failed_at,),
         )
         ledger.conn.commit()
         ledger.close()
@@ -78,11 +83,42 @@ def main() -> int:
             assert dialog._lbl_failed.text() == "Failed 1", dialog._lbl_failed.text()
             assert window._import_gate.holder is None
             failures = alerts_dialog.AlertFailuresDialog(data / "alerts.db", dialog)
+            deadline = time.monotonic() + 30
+            while not failures.is_loaded() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            assert failures.is_loaded(), "the failures read did not return"
             tables = failures.findChildren(QTableWidget)
             assert tables[0].item(0, 0).text() == "No free copy found"
             assert tables[1].item(0, 0).text() == "10.1/x"
+            failures.done(0)
             window._open_import()
             assert window._import_dialog is not None
+            # Remove duplicates deletes from the index, so it waits for the gate like an import.
+            window._open_backfill()
+            backfill = window._backfill_dialog
+            assert backfill is not None
+            gate = window._import_gate
+            assert gate.try_acquire("manual")
+            backfill._groups = []
+            backfill._run_dedupe()
+            assert backfill._dedupe_worker is None and backfill._waiting_for_gate
+            gate.release("manual")
+            assert gate.holder == "dedupe" and backfill._dedupe_worker is not None
+            deadline = time.monotonic() + 30
+            while gate.holder is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            assert gate.holder is None, "dedupe did not release the gate"
+            # The Settings group the window reads its label and account from.
+            settings_dialog = SettingsDialog(settings, db, window)
+            assert any(box.title() == "Citation alerts"
+                       for box in settings_dialog.findChildren(QGroupBox))
+            settings_dialog._alerts_label_edit.setText("  ")
+            settings_dialog._alerts_account_edit.setText(" alerts@example.org ")
+            settings_dialog._accept()
+            assert (settings.alerts_label, settings.alerts_account) == (
+                "Alerts", "alerts@example.org"), (settings.alerts_label, settings.alerts_account)
             window.close()
         finally:
             store.close()

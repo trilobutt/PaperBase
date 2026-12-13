@@ -40,7 +40,7 @@ py -3.12 -c "from paperbase.xxx import yyy; print('OK')"
 # Tests: needs neither sentence-transformers nor a display (see Dependencies)
 py -3.12 -m pytest tests
 
-# Behavioural checks: the import path, then the two taxa surfaces
+# Behavioural checks: the import path, the two taxa surfaces, then the citation alerts window
 py -3.12 tools/check_hash_schema.py      # content_hash column, queries, migration
 py -3.12 tools/check_hash_indexes.py     # both late-column indexes, fresh and migrated
 py -3.12 tools/check_metadata_read.py    # read_pdf / extract_doi / extract_isbn / sha256
@@ -51,6 +51,10 @@ py -3.12 tools/check_import_flush.py     # concurrent run, flush order, all thre
 py -3.12 tools/check_backfill.py         # HashBackfillWorker over readable and missing files
 py -3.12 tools/check_taxa_sidebar.py     # Taxa branch: populated, folded, kept open; filter
 py -3.12 tools/check_taxa_chips.py       # paper-panel taxon chips: validated add, lock, unlock
+py -3.12 tools/check_alerts_window.py    # Citation alerts window offscreen: failed mail check, queue, gate
+
+# Citation alerts: read-only Gmail check (needs GMAIL_APP_PASSWORD in credentials.env)
+py -3.12 tools/probe_gmail_alerts.py
 
 # Throughput, against the numbers in tasks/bench-baseline.txt
 py -3.12 tools/bench_network.py          # live Crossref; ~110ms/DOI pooled
@@ -66,7 +70,7 @@ py -3.12 tools/label_stats.py --thresholds 0.3 0.35 0.4 0.45 0.5 --sample 5000
 py -3.12 -c "import sqlite3; from pathlib import Path; from platformdirs import user_data_dir; conn = sqlite3.connect(str(Path(user_data_dir('PaperBase','PaperBase'))/'paperbase.db')); conn.row_factory = sqlite3.Row; print(dict(conn.execute('SELECT id,title,needs_review,file_path FROM papers WHERE doi=?',('10.xxxx/yyy',)).fetchone()))"
 ```
 
-**Runtime data dir:** `%LOCALAPPDATA%\PaperBase\PaperBase\` — `paperbase.db`, `index/`, `settings.json`,
+**Runtime data dir:** `%LOCALAPPDATA%\PaperBase\PaperBase\` — `paperbase.db`, `index/`, `settings.json`, `alerts.db` (see Citation Alerts),
 `paper_vectors.f32` + `paper_vectors.json` (the vector store; see Auto-Categorisation).
 `PAPERBASE_DATA_DIR` overrides it (must be an absolute path, else `SystemExit`); `tools/make_fixture.py` builds a throwaway one to test against.
 `import_state.json`, the default `taxonomy.txt`, and `taxa.txt` (always beside the taxonomy file) live at `{library_root}/` (alongside PDFs, not in app data dir).
@@ -102,6 +106,7 @@ paperbase/
 │   ├── settings_dialog.py        # Library root, folder pattern, user email
 │   ├── categorisation_dialog.py  # Progress dialog for retroactive categorisation
 │   ├── backfill_dialog.py        # Fingerprint scan progress + duplicate report
+│   ├── alerts_dialog.py          # Citation alerts window + failed-papers view
 │   └── fatal.py                  # DatabaseFault: any SQLite error ends the application
 ├── core/
 │   ├── db.py          # SQLite schema + all CRUD; no ORM
@@ -119,6 +124,12 @@ paperbase/
 │   ├── keywords.py    # extract_keywords: YAKE plus stop-token and overlap filters
 │   ├── backfill.py    # HashBackfillWorker: fills content_hash on pre-hash rows
 │   ├── dedupe.py      # DedupeWorker: removes hash duplicates, merging onto the keeper
+│   ├── alert_parse.py   # Parse Scholar, publisher and HighWire alert emails into hits
+│   ├── alert_ledger.py  # AlertLedger: alerts.db (harvested papers, import queue, budget)
+│   ├── alert_mail.py    # GmailAlerts: IMAP label walk, header/body fetch, UID MOVE to Bin
+│   ├── alert_harvest.py # AlertHarvestWorker(QThread): mail to ledger, then bin
+│   ├── alert_import.py  # AlertImportController: paced, resumable ImportWorker batches
+│   ├── import_gate.py   # ImportGate: one ImportWorker at a time across windows
 │   └── llm.py         # Dead code — thin adapter over EmbeddingCategoriser, not imported anywhere
 └── models/
     ├── paper.py
@@ -327,7 +338,51 @@ moving a client argument onto a request, check it is in the per-request signatur
 `download_via_unpaywall(doi, user_email, tmp_dir, rate_limiter, client)` and
 `download_pdf_direct(url, doi, tmp_dir, client)` take the caller's client; `user_email` stays
 because Unpaywall takes it as a query parameter rather than a User-Agent.
-GET `https://api.unpaywall.org/v2/{doi}?email={user_email}`. Uses `best_oa_location.url_for_pdf`; falls back to `best_oa_location.url`. No OA PDF → `DownloadResult(success=False, reason="no_oa_pdf")` — do NOT add to library. Saves to `{library_root}/tmp/{doi_sanitised}.pdf` (replace `/` with `_`, strip illegal chars).
+GET `https://api.unpaywall.org/v2/{doi}?email={user_email}`. A 429 returns `reason="rate_limited"`
+and a 5xx `http_error`, since neither says anything about the paper; any other non-200, or no
+`best_oa_location`, is `no_oa_pdf`; do NOT add to library. It then tries the `url_for_pdf` of up
+to three open locations, best first, and after them up to three landing pages, downloading the
+PDF each one serves or names (`scrape_landing_page`). Saves to
+`{library_root}/tmp/{doi_sanitised}_{12 hex chars}.pdf`; the suffix is unique per download
+because concurrent downloads without a DOI all carry the label `unknown`.
+
+---
+
+## Citation Alerts (`core/alert_*.py`, `core/import_gate.py`, `ui/alerts_dialog.py`)
+
+One click runs two stages in order.
+
+- **Harvest** (`AlertHarvestWorker(QThread)`): `GmailAlerts` (stdlib `imaplib`) signs in with
+  the app password `read_app_password()` loads, opens `Settings.alerts_label` on
+  `alerts_account` (blank means `user_email`), and walks it in UID windows of 20,000, because
+  imaplib refuses response lines over 1 MB. Mail from senders `is_alert_sender` rejects stays
+  untouched. Each alert is parsed (`core/alert_parse.py`), its papers recorded and committed,
+  and only then `UID MOVE`d to the Bin. Mail received before the ledger's
+  `harvested_through` is binned from headers alone, which keeps a backlog inside Gmail's
+  ~2.5 GB/day IMAP download limit. After the mail, click-tracking links are followed once
+  (`resolve_redirects`; dead ones become NULL) and every paper the library lacks is queued
+  (`enqueue_new`, matched on DOI or on a normalised title of 30+ characters).
+- **Import** (`AlertImportController(QObject)`): feeds the queue to `ImportWorker` in chunks
+  of 500 of one mode, with one shared `RateLimiter` whose `unpaywall_calls` is the spend.
+  At most 90,000 Unpaywall calls per UTC day; a `rate_limited` result marks the day spent,
+  and the controller sleeps to 00:05 UTC. Failures return to the queue on runs at least 90
+  days after their last try, up to 4 attempts, since embargoes lapse.
+
+`ImportGate` (owned by `MainWindow`) admits one Tantivy writer at a time, since the writer is
+not safe across threads: an `ImportWorker` from either window, or `BackfillDialog`'s
+`DedupeWorker`. Each Import window takes a token of its own, because Settings replaces a
+cached one that may still be running. A manual action wins: finding the gate held, it calls
+`request_yield`, the controller stops its batch, settles what finished and releases, and the
+waiting window starts on `released`. A batch that ends on `run_failed` or `database_failed`
+settles nothing and halts the run, since what it reported may not be durable. `MainWindow.closeEvent` calls `AlertsDialog.shutdown()`,
+which stops both stages and waits for them before `main()` closes the database and index.
+
+`alerts.db` holds `papers` (every hit, keyed `doi:`, `title:` or `url:`), `queue` (`pending`,
+`done` or `failed`, with `reason` and `attempts`), `budget` (UTC day to calls) and `meta`
+(`harvested_through`). Over half a million queue rows a scan takes about a second, so the
+window reads counts and failures on `LedgerRead` threads, and `counts()` and
+`recent_failures()` have covering indexes. The window imports only what the user's own alert
+mail lists; it builds no citation graph. `tools/probe_gmail_alerts.py` tests the Gmail side read-only.
 
 ---
 
@@ -480,7 +535,7 @@ between rows, with the splitter handle at the same 20px so the black reads as on
 
 ```
 ╭─────────────────────────────────────────────────────────────╮
-│  [Search .......................] [Search] [Import] [Categorise] [Settings]
+│  [Search .......................] [Search] [Import] [Citation alerts] [Categorise] [Settings]
 ╰─────────────────────────────────────────────────────────────╯
 ╭────────────╮ ╭──────────────────────────────╮ ╭────────────╮
 │ Library    │ │ Papers            2,000 papers│ │ Paper      │
@@ -533,6 +588,10 @@ sits in the Papers panel's header slot via `GlassPanel.add_header_widget`.
   unlinked only after it and the keeper re-hash to the group digest.
 - The Import dialog shows one amber line when coverage is incomplete, and nothing at all when
   it is complete. That gap is the one place the missing fingerprints cost the user something.
+- `AlertsDialog` (`ui/alerts_dialog.py`, command-bar `Citation alerts`) is amber like the
+  rest of the import family: `Gmail`, `Import` and `Activity` panels over a chrome bar, built
+  once by `MainWindow` and hidden on close so a run continues. `Failed papers…` opens
+  `AlertFailuresDialog`: counts by reason, the latest 500, and a TSV export.
 
 ---
 
@@ -580,7 +639,8 @@ them, one accent hue per region. Tokens live as module constants in `paperbase/u
 - Python 3.12 (`py -3.12`). Type hints on all signatures.
 - `pathlib.Path` throughout; no `os.path`.
 - `dataclasses` for all DTOs. No ORM.
-- All SQL as parameterised strings in `core/db.py`.
+- All SQL as parameterised strings in `core/db.py`, except `alerts.db`'s, which
+  `core/alert_ledger.py` owns (a separate database the library never reads).
 - No global mutable state; constructor injection for DB, indexer, settings.
 - Qt signals as class attributes with `pyqtSignal`.
 - `asyncio` for all HTTP. `ImportWorker` creates its own `asyncio.new_event_loop()` — not connected to the qasync main loop.
@@ -598,7 +658,7 @@ them, one accent hue per region. Tokens live as module constants in `paperbase/u
   once failed 2,077 imports in a row and orphaned each one's PDF). Every bulk worker calls
   `Database.require_intact()` (`PRAGMA quick_check`, ~1.5s) before its first write.
   `ImportWorker` reports a fault as `database_failed`, never `run_failed`, and writes nothing
-  after it, flush included; `import_alerts.py` then stops without recording the chunk. In the
+  after it, flush included. In the
   GUI, `ui/fatal.py`'s `DatabaseFault` takes it from `sys.excepthook` (any thread), the
   qasync loop's exception handler, or that signal, shows one dialog and `os._exit`s.
 - Worker → UI: Qt signals only.
@@ -612,6 +672,9 @@ them, one accent hue per region. Tokens live as module constants in `paperbase/u
   until each clipped its own name.
 - A `QPushButton` given a fixed width under 40px shows no label: the theme pads buttons
   16px a side.
+- An offscreen render (`QT_QPA_PLATFORM=offscreen`) for a screenshot draws every glyph as an
+  empty box unless `QT_QPA_FONTDIR=C:/Windows/Fonts` is set; the checks never notice, since
+  they read widget text, not pixels.
 - Drag from `QTableView`: must implement `flags()` (+`ItemIsDragEnabled`), `mimeTypes()`, `mimeData()` on the model. `setDragEnabled(True)` alone does nothing.
 - Drop onto `QTreeView`: subclass + override `dragEnterEvent`/`dragMoveEvent`/`dropEvent`. Use `event.position().toPoint()` (not `event.pos()`).
 - MIME type for drag-drop: `application/x-paperbase-paper-ids` (comma-separated IDs, UTF-8).
@@ -700,6 +763,7 @@ dependencies = [
     "numpy>=1.26",
     "sentence-transformers>=3.0",
     "yake>=0.7",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.optional-dependencies]
@@ -720,7 +784,7 @@ with no `QApplication` and no event loop. `pytest-qt` is a dev placeholder.
 
 The `tools/check_*.py` scripts listed under Commands are the behavioural checks: each does its
 own `sys.path.insert`, runs against a throwaway `tempfile.mkdtemp()` fixture, prints one `OK`
-line and exits 0. Run all ten, and the pytest suite, after touching the import, metadata,
+line and exits 0. Run all eleven, and the pytest suite, after touching the import, metadata,
 dedupe, categorisation or taxa paths.
 
 Every check must point `PAPERBASE_DATA_DIR` at a throwaway path, never at the real data
@@ -730,3 +794,6 @@ failure.
 
 `yake` pulls seven transitive dependencies (`click`, `colorama`, `jellyfish`, `networkx`, `segtok`, `tabulate`, `regex`),
 all with prebuilt cp312 Windows wheels.
+
+`python-dotenv` has no dependencies of its own. Only `core/alert_mail.py` uses it, to read
+`GMAIL_APP_PASSWORD` from `%USERPROFILE%\.abl\credentials.env`; never log or display that value.

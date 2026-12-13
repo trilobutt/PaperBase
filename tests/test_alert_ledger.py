@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from paperbase.core import alert_ledger
 from paperbase.core.alert_ledger import AlertLedger, QueueCounts
 from paperbase.core.alert_parse import Hit
 
@@ -113,3 +114,24 @@ def test_dead_tracking_links_are_tried_once(ledger, monkeypatch) -> None:
     assert len(tried) == 2
     rows = dict(ledger.conn.execute("SELECT title, doi FROM papers"))
     assert rows == {"Leads somewhere useful": "10.1234/abc", "Leads nowhere at all now": None}
+
+
+def test_resolve_redirects_commits_each_batch_and_honours_stop(tmp_path: Path, monkeypatch) -> None:
+    ledger = AlertLedger(tmp_path / "alerts.db")
+    ledger.open()
+    total = alert_ledger.REDIRECT_BATCH * 2
+    for n in range(total):
+        ledger.record(Hit(f"short {n}", f"https://m.example.org/ls/click?n={n}", None),
+                      "s@example.org", "2026-12-01")
+    ledger.commit()
+    monkeypatch.setattr(alert_ledger, "follow_redirector",
+                        lambda url: "https://doi.org/10.1234/" + url.rsplit("=", 1)[1])
+    calls = iter([False, True])
+    resolved = ledger.resolve_redirects(should_stop=lambda: next(calls))
+    assert resolved == alert_ledger.REDIRECT_BATCH
+    assert not ledger.conn.in_transaction
+    other = sqlite3.connect(tmp_path / "alerts.db")
+    assert other.execute("SELECT count(*) FROM papers WHERE doi IS NOT NULL").fetchone()[0] == (
+        alert_ledger.REDIRECT_BATCH)
+    other.close()
+    ledger.close()

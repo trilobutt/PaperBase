@@ -26,6 +26,10 @@ class Settings:
         self.folder_pattern: str = "{journal}/{year}/{author} ({year}) {title}.pdf"
         self.last_import_dir: str = ""
         self.secondary_dest: str = ""
+        # Citation alerts: the Gmail label they collect in, and the account (blank means
+        # user_email). The app password lives in the credentials file, never here.
+        self.alerts_label: str = "Alerts"
+        self.alerts_account: str = ""
         # Auto-categorisation
         self.categories: list[dict] = []        # [{"name": "...", "description": "..."}]
         self.auto_categorise: bool = True       # run categoriser on each new import
@@ -59,6 +63,8 @@ class Settings:
             "folder_pattern": self.folder_pattern,
             "last_import_dir": self.last_import_dir,
             "secondary_dest": self.secondary_dest,
+            "alerts_label": self.alerts_label,
+            "alerts_account": self.alerts_account,
             "categories": self.categories,
             "auto_categorise": self.auto_categorise,
             "category_threshold": self.category_threshold,
@@ -79,6 +85,8 @@ class Settings:
                 s.folder_pattern = data.get("folder_pattern", s.folder_pattern)
                 s.last_import_dir = data.get("last_import_dir", "")
                 s.secondary_dest = data.get("secondary_dest", "")
+                s.alerts_label = data.get("alerts_label", s.alerts_label)
+                s.alerts_account = data.get("alerts_account", "")
                 s.categories = data.get("categories", [])
                 s.auto_categorise = data.get("auto_categorise", True)
                 s.category_threshold = float(data.get("category_threshold", 0.35))
@@ -181,6 +189,32 @@ class SettingsDialog(QDialog):
         form.addRow("", pattern_note)
 
         layout.addWidget(general_box)
+
+        # ---- Citation alerts ----
+        # Amber, because the alerts window belongs to the import family, which owns amber.
+        alerts_box = QGroupBox("Citation alerts")
+        alerts_box.setProperty("accent", "amber")
+        alerts_form = QFormLayout(alerts_box)
+        alerts_form.setVerticalSpacing(theme.SPACE)
+        alerts_form.setHorizontalSpacing(theme.SPACE * 2)
+
+        self._alerts_label_edit = QLineEdit(self._settings.alerts_label)
+        self._alerts_label_edit.setPlaceholderText("Alerts")
+        alerts_form.addRow("Gmail label:", self._alerts_label_edit)
+
+        self._alerts_account_edit = QLineEdit(self._settings.alerts_account)
+        self._alerts_account_edit.setPlaceholderText("Same as the email above")
+        alerts_form.addRow("Gmail account:", self._alerts_account_edit)
+
+        alerts_note = QLabel(
+            "Signs in with a Gmail app password stored as GMAIL_APP_PASSWORD in "
+            "%USERPROFILE%\\.abl\\credentials.env. PaperBase never shows or saves it."
+        )
+        alerts_note.setObjectName("FieldNote")
+        alerts_note.setWordWrap(True)
+        alerts_form.addRow("", alerts_note)
+
+        layout.addWidget(alerts_box)
 
         # ---- Auto-categorisation settings ----
         # Lime, because this group configures the categoriser, and the categoriser owns
@@ -573,6 +607,8 @@ class SettingsDialog(QDialog):
         self._settings.user_email = self._email_edit.text().strip()
         self._settings.folder_pattern = self._pattern_edit.text().strip()
         self._settings.secondary_dest = self._secondary_dest_edit.text().strip()
+        self._settings.alerts_label = self._alerts_label_edit.text().strip() or "Alerts"
+        self._settings.alerts_account = self._alerts_account_edit.text().strip()
         self._settings.auto_categorise = self._auto_cat_check.isChecked()
         self._settings.category_threshold = self._threshold_spin.value()
         self._settings.tag_count = self._tag_count_spin.value()

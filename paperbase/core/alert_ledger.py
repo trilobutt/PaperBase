@@ -15,6 +15,7 @@ import csv
 import itertools
 import logging
 import sqlite3
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -52,12 +53,18 @@ CREATE TABLE IF NOT EXISTS queue (
     attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS queue_status ON queue(status, ord);
+-- Covering indexes for counts() and recent_failures(): over half a million rows, a scan
+-- for either took about a second, run on the UI thread after every batch.
+CREATE INDEX IF NOT EXISTS queue_status_mode ON queue(status, mode);
+CREATE INDEX IF NOT EXISTS queue_failed_at ON queue(status, at, ord);
 CREATE TABLE IF NOT EXISTS budget (day TEXT PRIMARY KEY, calls INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 # Titles shorter than this ("Editorial", "Reply") collide across unrelated papers.
 MIN_TITLE_KEY = 30
+# Click links followed, and committed, per step of resolve_redirects.
+REDIRECT_BATCH = 40
 
 
 @dataclass(slots=True, frozen=True)
@@ -161,11 +168,15 @@ class AlertLedger:
             (key, hit.doi, hit.url, hit.title, normed, sender, seen),
         )
 
-    def resolve_redirects(self, workers: int = 4) -> int:
+    def resolve_redirects(
+        self, should_stop: Callable[[], bool] = lambda: False, workers: int = 4
+    ) -> int:
         """Follow every click-tracking link once; returns how many now lead somewhere.
 
         A link that leads nowhere is set to NULL, so a dead mailer link costs one request
-        in its lifetime rather than one per run.
+        in its lifetime rather than one per run. Links are followed in batches, each
+        committed on its own, so no write transaction stays open across network calls, a
+        crash keeps what was followed, and `should_stop` is honoured between batches.
         """
         rows = self.conn.execute(
             "SELECT key, url FROM papers WHERE doi IS NULL AND url LIKE '%/click%'"
@@ -173,15 +184,20 @@ class AlertLedger:
         pending = [(key, url) for key, url in rows if REDIRECTOR_RE.match(url)]
         resolved = 0
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            targets = pool.map(follow_redirector, (url for _, url in pending))
-            for (key, _), target in zip(pending, targets, strict=True):
-                url = clean_url(target) if target else None
-                self.conn.execute(
-                    "UPDATE papers SET url = ?, doi = ? WHERE key = ?",
-                    (url, url_doi(url) if url else None, key),
-                )
-                resolved += url is not None
-        self.conn.commit()
+            for start in range(0, len(pending), REDIRECT_BATCH):
+                if should_stop():
+                    break
+                batch = pending[start : start + REDIRECT_BATCH]
+                targets = list(pool.map(follow_redirector, (url for _, url in batch)))
+                updates = []
+                for (key, _), target in zip(batch, targets, strict=True):
+                    url = clean_url(target) if target else None
+                    updates.append((url, url_doi(url) if url else None, key))
+                    resolved += url is not None
+                with self.conn:
+                    self.conn.executemany(
+                        "UPDATE papers SET url = ?, doi = ? WHERE key = ?", updates
+                    )
         return resolved
 
     def enqueue_new(self, library_db: Path) -> int:

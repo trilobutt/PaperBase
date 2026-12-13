@@ -1,6 +1,7 @@
 import imaplib
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -59,7 +60,10 @@ class FakeIMAP:
 
 
 def _session(fake: FakeIMAP) -> am.GmailAlerts:
-    return am.GmailAlerts("me@gmail.com", "pw", "Alerts", connect=lambda: fake)
+    # FakeIMAP answers only the IMAP4 methods GmailAlerts calls.
+    return am.GmailAlerts(
+        "me@gmail.com", "pw", "Alerts", connect=lambda: cast(imaplib.IMAP4, fake)
+    )
 
 
 def test_open_finds_the_bin_and_counts_the_label() -> None:

@@ -62,9 +62,15 @@ def main(argv: list[str] | None = None) -> int:
                 "CASE status WHEN 'pending' THEN 0 ELSE 1 END FROM i.items"
             )
             conn.execute("INSERT OR REPLACE INTO budget SELECT day, calls FROM i.budget")
+            # In the same transaction as the queue: a filled queue with no cutoff would make
+            # a rerun refuse and the first Gmail run download every old alert in full.
+            conn.execute(
+                "INSERT INTO meta VALUES ('harvested_through', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (cutoff.isoformat(),),
+            )
         conn.execute("DETACH DATABASE h")
         conn.execute("DETACH DATABASE i")
-        ledger.set_harvested_through(cutoff)
         papers = conn.execute("SELECT count(*) FROM papers").fetchone()[0]
         counts = ledger.counts()
         print(f"papers {papers}; queue {counts.total} (done {counts.done}, "

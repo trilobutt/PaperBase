@@ -24,6 +24,8 @@ class FakeWorker(QObject):
     item_finished = pyqtSignal(str, bool, bool)
     item_failed = pyqtSignal(str, str)
     progress = pyqtSignal(int, int, int, int, int, int)
+    run_failed = pyqtSignal(str)
+    database_failed = pyqtSignal(str)
     finished = pyqtSignal()
     made: ClassVar[list["FakeWorker"]] = []
 
@@ -55,10 +57,17 @@ class FakeWorker(QObject):
     def request_stop(self) -> None:
         self.stop_requested = True
 
+    def fail(self, signal: str, settled: int) -> None:
+        """Report the first `settled` items done, then stop on a run or database fault."""
+        for item in self.items[:settled]:
+            self.item_finished.emit(item, True, False)
+        getattr(self, signal).emit("ValueError: An IO error occurred")
+        self.finished.emit()
+
     def request_pause(self) -> None: ...
     def request_resume(self) -> None: ...
     def wait(self, _ms: int) -> bool:
-        return True
+        return not self.hold
 
 
 @pytest.fixture
@@ -153,3 +162,46 @@ def test_waits_for_the_import_window_and_yields_to_it(setup) -> None:
 
 def test_wakes_just_after_utc_midnight() -> None:
     assert next_wake(NOW) == datetime(2026, 12, 6, 0, 5, tzinfo=UTC)
+
+
+def test_resume_during_the_budget_sleep_says_it_is_still_asleep(setup) -> None:
+    path, gate = setup
+    led = AlertLedger(path)
+    led.open()
+    led.spend_day(NOW.date().isoformat(), DAILY_UNPAYWALL_BUDGET)
+    led.close()
+    ctl, states = _controller(path, gate)
+    ctl.start()
+    sleeping = states[-1]
+    ctl.pause()
+    assert states[-1] == "Paused"
+    ctl.resume()
+    assert states[-1] == sleeping and sleeping.startswith("Sleeping")
+    ctl.stop()
+
+
+@pytest.mark.parametrize("signal", ["run_failed", "database_failed"])
+def test_a_failed_batch_settles_nothing_and_halts(setup, signal: str) -> None:
+    path, gate = setup
+    ctl, states = _controller(path, gate, hold=True)
+    faults: list[str] = []
+    ctl.database_failed.connect(faults.append)
+    ctl.start()
+    FakeWorker.made[0].fail(signal, settled=1)
+    _settle_events()
+    # The item reported done before the fault may not be durable: it stays pending.
+    assert {s for s, _ in _statuses(path).values()} == {"pending"}
+    assert states[-1] == "Halted: the import batch failed; see the log"
+    assert len(FakeWorker.made) == 1 and gate.holder is None and not ctl.is_running()
+    assert faults == (["ValueError: An IO error occurred"] if signal == "database_failed" else [])
+
+
+def test_a_batch_outliving_shutdown_settles_nothing(setup) -> None:
+    path, gate = setup
+    ctl, states = _controller(path, gate, hold=True)
+    ctl.start()
+    ctl.shutdown(timeout_ms=1)   # the held worker never finishes in time
+    assert states[-1] == "Stopped" and not ctl.is_running()
+    FakeWorker.made[0].complete()   # ends after the ledger closed: no settle, no crash
+    _settle_events()
+    assert {s for s, _ in _statuses(path).values()} == {"pending"}

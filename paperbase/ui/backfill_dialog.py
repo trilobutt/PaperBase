@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 from paperbase.core.backfill import HashBackfillWorker
 from paperbase.core.db import Database
 from paperbase.core.dedupe import DedupeWorker
+from paperbase.core.import_gate import ImportGate
 from paperbase.core.indexer import Indexer
 from paperbase.models.paper import Paper
 from paperbase.ui import theme
@@ -46,6 +47,10 @@ MAX_GROUPS_SHOWN = 200
 # stylesheet replaces rather than merges, so recolouring the heading has to restate both,
 # or the global sheet's body size takes over and the display heading silently shrinks.
 _EMPTY_HEADING_PT = 22
+
+# Removing duplicates deletes from the Tantivy index, so it takes the same gate as an
+# ImportWorker: never two writers on the index at once.
+GATE_OWNER = "dedupe"
 
 
 def _plural(count: int, singular: str, plural: str) -> str:
@@ -67,13 +72,20 @@ class BackfillDialog(QDialog):
     _PAGE_RESULT = 1
 
     def __init__(
-        self, db: Database, indexer: Indexer, parent: Optional[QWidget] = None
+        self,
+        db: Database,
+        indexer: Indexer,
+        *,
+        gate: ImportGate,
+        parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Fingerprint Library")
         self.setMinimumSize(720, 700)
         self._db = db
         self._indexer = indexer
+        self._gate = gate
+        self._waiting_for_gate = False
         self._worker: Optional[HashBackfillWorker] = None
         self._dedupe_worker: Optional[DedupeWorker] = None
         self._groups: list[tuple[str, list[int]]] = []
@@ -324,13 +336,35 @@ class BackfillDialog(QDialog):
 
         self._dedupe_btn.setEnabled(False)
         self._start_btn.setEnabled(False)
+        self._run_dedupe()
+
+    def _run_dedupe(self) -> None:
+        if not self._gate.try_acquire(GATE_OWNER):
+            # An import holds the index. A citation-alert batch is asked to set its papers
+            # down early; a manual import is waited out.
+            if not self._waiting_for_gate:
+                self._waiting_for_gate = True
+                self._status_label.setText(
+                    "Waiting for the running import to set down its current papers…"
+                )
+                self._gate.released.connect(self._retry_dedupe)
+                self._gate.request_yield()
+            return
+
         self._bar_glow.setEnabled(True)
         self._progress_bar.setValue(0)
         self._status_label.setText("Removing duplicates…")
         self._dedupe_worker = DedupeWorker(self._db, self._indexer, self._groups, parent=self)
         self._dedupe_worker.progress.connect(self._on_dedupe_progress)
         self._dedupe_worker.finished_all.connect(self._on_dedupe_finished)
+        # The thread's own finished, which fires even if run() ends without finished_all.
+        self._dedupe_worker.finished.connect(lambda: self._gate.release(GATE_OWNER))
         self._dedupe_worker.start()
+
+    def _retry_dedupe(self) -> None:
+        self._gate.released.disconnect(self._retry_dedupe)
+        self._waiting_for_gate = False
+        self._run_dedupe()
 
     @pyqtSlot(int, int)
     def _on_dedupe_progress(self, done: int, total: int) -> None:

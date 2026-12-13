@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton,
     QSizePolicy, QSplitter, QVBoxLayout, QWidget,
@@ -11,12 +12,14 @@ from PyQt6.QtWidgets import (
 
 from paperbase.core.categoriser import EmbeddingCategoriser
 from paperbase.core.db import Database
+from paperbase.core.import_gate import ImportGate
 from paperbase.core.indexer import Indexer
 from paperbase.core.taxa import TaxonTree, load_taxa
 from paperbase.core.taxonomy import TaxonomyError, load_taxonomy
 from paperbase.core.vectors import VectorStore
 from paperbase.models.paper import Paper
 from paperbase.ui import theme
+from paperbase.ui.alerts_dialog import AlertsDialog
 from paperbase.ui.backfill_dialog import BackfillDialog
 from paperbase.ui.categorisation_dialog import CategorizationDialog
 from paperbase.ui.collection_tree import CollectionTree
@@ -50,6 +53,9 @@ class MainWindow(QMainWindow):
         self._import_dialog: Optional[ImportDialog] = None
         self._cat_dialog: Optional[CategorizationDialog] = None
         self._backfill_dialog: Optional[BackfillDialog] = None
+        self._alerts_dialog: Optional[AlertsDialog] = None
+        # One ImportWorker at a time across the Import and Citation alerts windows.
+        self._import_gate = ImportGate(self)
 
         self._taxa: TaxonTree = TaxonTree([])
         self._categoriser = EmbeddingCategoriser()
@@ -137,6 +143,11 @@ class MainWindow(QMainWindow):
         import_btn.setObjectName("primary")
         import_btn.clicked.connect(self._open_import)
         commands.addWidget(import_btn)
+
+        alerts_btn = QPushButton("Citation alerts")
+        alerts_btn.setToolTip("Check Gmail for citation alerts and import the papers they list")
+        alerts_btn.clicked.connect(self._open_alerts)
+        commands.addWidget(alerts_btn)
 
         categorise_btn = QPushButton("Categorise")
         categorise_btn.setToolTip("Auto-categorise and tag all papers using text embeddings")
@@ -264,6 +275,7 @@ class MainWindow(QMainWindow):
                 state_file=state_file,
                 categoriser=self._categoriser,
                 vector_store=self._vector_store,
+                gate=self._import_gate,
                 parent=self,
             )
             self._import_dialog.import_finished.connect(self.refresh_all)
@@ -273,6 +285,31 @@ class MainWindow(QMainWindow):
             )
         self._import_dialog.show()
         self._import_dialog.raise_()
+
+    def _open_alerts(self) -> None:
+        if not self._settings.is_configured():
+            self._open_settings()
+            if not self._settings.is_configured():
+                return
+
+        # Built once and never reset: it owns a run that may last days, and it reads the
+        # shared Settings and categoriser at the start of each batch.
+        if self._alerts_dialog is None:
+            self._alerts_dialog = AlertsDialog(
+                db=self._db,
+                indexer=self._indexer,
+                settings=self._settings,
+                data_dir=self._settings_path.parent,
+                gate=self._import_gate,
+                categoriser=self._categoriser,
+                vector_store=self._vector_store,
+                parent=self,
+            )
+            self._alerts_dialog.import_finished.connect(self.refresh_all)
+            self._alerts_dialog.batch_settled.connect(self._refresh_status)
+            self._alerts_dialog.database_failed.connect(self.database_failed)
+        self._alerts_dialog.show()
+        self._alerts_dialog.raise_()
 
     def _open_categorise(self) -> None:
         if not self._settings.is_configured():
@@ -326,7 +363,9 @@ class MainWindow(QMainWindow):
         shut for it would make the library unusable for the duration.
         """
         if self._backfill_dialog is None:
-            self._backfill_dialog = BackfillDialog(db=self._db, indexer=self._indexer, parent=self)
+            self._backfill_dialog = BackfillDialog(
+                db=self._db, indexer=self._indexer, gate=self._import_gate, parent=self
+            )
             self._backfill_dialog.finished.connect(self._on_backfill_finished)
         self._backfill_dialog.show()
         self._backfill_dialog.raise_()
@@ -360,3 +399,10 @@ class MainWindow(QMainWindow):
         self._search_panel.refresh_tags()
         self._collection_tree.refresh()
         self._refresh_status()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        # The alerts import runs for days and must set its batch down before main()
+        # closes the database and index under it.
+        if self._alerts_dialog is not None:
+            self._alerts_dialog.shutdown()
+        super().closeEvent(event)

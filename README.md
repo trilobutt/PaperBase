@@ -15,9 +15,10 @@ Built for researchers with libraries of 100k+ papers who need sub-second full-te
 - **Automatic file organisation** into a configurable folder hierarchy (e.g. `{journal}/{year}/{author} ({year}) {title}.pdf`)
 - **Hierarchical collections** and free-form tags; drag papers from the results table directly onto a collection to assign membership
 - **Flat SQLite schema** — no normalised author/journal tables; every metadata edit is a single `UPDATE`, no joins, no latency
-- **Duplicate detection** — all import modes skip papers already in the library by DOI, with counts reported in the import summary
+- **Duplicate detection**: all import modes skip papers already in the library by file fingerprint, DOI or ISBN, with counts reported in the import summary
 - **Batch import** with resumable progress for first-run ingestion of existing large libraries
 - Non-modal import: the application is fully usable during background import
+- **Citation alerts**: clears a Gmail alerts label into the library, binning each email once its papers are queued
 
 ## Requirements
 
@@ -62,6 +63,7 @@ All persistent state is written to `%LOCALAPPDATA%\PaperBase\PaperBase\`:
 | `paperbase.db` | SQLite database |
 | `index/` | Tantivy full-text index |
 | `settings.json` | Library root, email, folder naming pattern |
+| `alerts.db` | Citation alerts: harvested papers, import queue, daily Unpaywall use |
 
 `import_state.json` (first-run import resume state) lives at `{library_root}\import_state.json`.
 
@@ -78,7 +80,7 @@ Drag and drop PDF files onto the queue. PaperBase will:
 3. Move each file into the organised folder hierarchy
 4. Index the full text
 
-Files already present in the library (matched by DOI) are skipped and counted as duplicates in the summary.
+Files already present in the library (matched by file fingerprint, DOI or ISBN) are skipped and counted as duplicates in the summary.
 
 ### Paste DOIs
 
@@ -93,6 +95,18 @@ One URL per line. Accepts both direct PDF links and publisher/repository landing
 3. Report any URL where no PDF could be obtained
 
 The import dialog is non-modal. Close it and the import continues in the status bar.
+
+## Citation alerts
+
+**Citation alerts** on the toolbar reads a Gmail label (default `Alerts`) for Google Scholar, journal and publisher alert emails, records every paper they list, moves each email to the Bin once its papers are recorded, and imports the papers in the background. Mail from any other sender is left in place.
+
+Setup:
+
+1. Turn on 2-Step Verification for the Google account and create an app password at https://myaccount.google.com/apppasswords
+2. Add a line `GMAIL_APP_PASSWORD=<app password>` to `%USERPROFILE%\.abl\credentials.env`
+3. In **Settings → Citation alerts**, set the label, and the Gmail account if it differs from the email PaperBase uses for Crossref
+
+Unpaywall is used for at most 90,000 lookups a day, so a large backlog takes several days: leave PaperBase open, and when the day's allowance is spent the window waits until just after midnight UTC. Closing PaperBase stops after the papers in hand, and **Check mail and import** resumes. A manual import always takes priority. Papers with no free copy are tried again on runs at least 90 days later, up to four tries; **Failed papers…** lists them by reason and saves the full list.
 
 ## First-run import of an existing library
 

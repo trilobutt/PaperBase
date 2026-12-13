@@ -1,34 +1,23 @@
-"""Harvest citing papers from citation-alert emails into PaperBase import lists.
+"""Parsers for citation-alert emails: which senders are alerts, and which papers each lists.
 
-Reads a Thunderbird mbox (never writes to it), records every citing paper in
-`<out>/harvest.db`, and writes `dois_NNN.txt` / `urls_NNN.txt` batches for the
-Import dialog, skipping papers the library already holds.
-
-    py -3.12 tools/harvest_alerts.py --mbox "<profile>/Alerts" --out alert_harvest
-
-The `papers` table accumulates across runs and is never emptied: once the source
-mail is deleted it is the only record. The `messages` table describes the latest
-run, giving how many papers each email yielded.
+Google Scholar alerts and the publisher "article event" family (Atypon, Wiley, PNAS,
+HighWire CiteTrack and others) are recognised by sender. `parse_message` returns the
+citing papers an email lists as `Hit`s, each with the cleanest DOI or URL the email
+offers; tracking parameters and click-counting redirects are stripped or followed.
 """
 
-import argparse
 import email
 import email.message
 import email.utils
 import html
+import http.client
 import logging
-import os
 import re
-import sqlite3
-import sys
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -93,22 +82,6 @@ TRACKING_PARAMS = frozenset({
 REDIRECTOR_RE = re.compile(r"(?i)^https?://[^/]+/(?:ls|wf)/click\b")
 USER_AGENT = "Mozilla/5.0 (compatible; PaperBase/1.0)"
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS messages (
-    message_id TEXT NOT NULL,
-    sender     TEXT NOT NULL,
-    papers     INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS papers (
-    key    TEXT PRIMARY KEY,
-    doi    TEXT,
-    url    TEXT,
-    title  TEXT NOT NULL,
-    norm   TEXT NOT NULL,
-    sender TEXT NOT NULL,
-    seen   TEXT NOT NULL
-);
-"""
 
 
 @dataclass(slots=True, frozen=True)
@@ -286,38 +259,24 @@ def body_of(msg: email.message.Message) -> tuple[str, bool]:
     return plain, False
 
 
+def sender_address(header: str) -> str:
+    """The bare, lower-cased address in a From header."""
+    return email.utils.parseaddr(header)[1].lower()
+
+
+def is_alert_sender(sender: str) -> bool:
+    """True for an address whose citation alerts this module can parse."""
+    return sender == SCHOLAR or sender in PUBLISHERS or sender.endswith(HIGHWIRE_DOMAINS)
+
+
 def parse_message(msg: email.message.Message) -> tuple[str, list[Hit] | None]:
     """Return (sender, hits); hits is None for mail that is not a citation alert."""
-    sender = email.utils.parseaddr(str(msg.get("from", "")))[1].lower()
+    sender = sender_address(str(msg.get("from", "")))
     if sender == SCHOLAR:
         return sender, scholar_hits(body_of(msg)[0])
-    if sender in PUBLISHERS or sender.endswith(HIGHWIRE_DOMAINS):
+    if is_alert_sender(sender):
         return sender, publisher_hits(*body_of(msg))
     return sender, None
-
-
-def iter_mbox(path: Path) -> Iterator[email.message.Message]:
-    buf: list[bytes] = []
-    with path.open("rb", buffering=1 << 20) as handle:
-        for line in handle:
-            if line.startswith(b"From ") and (
-                line.startswith(b"From - ") or line.rstrip()[-4:].isdigit()
-            ):
-                if buf:
-                    yield email.message_from_bytes(b"".join(buf))
-                buf = []
-                continue
-            buf.append(line)
-    if buf:
-        yield email.message_from_bytes(b"".join(buf))
-
-
-def expunged(msg: email.message.Message) -> bool:
-    """True for a message Thunderbird has deleted but not yet compacted away."""
-    try:
-        return bool(int(str(msg.get("x-mozilla-status", "0")), 16) & 0x0008)
-    except ValueError:
-        return False
 
 
 def sent_date(msg: email.message.Message) -> str:
@@ -325,47 +284,6 @@ def sent_date(msg: email.message.Message) -> str:
         return email.utils.parsedate_to_datetime(str(msg.get("date"))).date().isoformat()
     except (TypeError, ValueError):
         return ""
-
-
-def record(db: sqlite3.Connection, hit: Hit, sender: str, seen: str) -> None:
-    normed = norm(hit.title)
-    if hit.doi:
-        key = "doi:" + hit.doi
-    elif len(normed) >= 30:
-        key = "title:" + normed
-    else:  # short titles ("Editorial") collide across unrelated papers
-        key = "url:" + (hit.url or normed)
-    db.execute(
-        "INSERT INTO papers VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
-        "url = CASE WHEN url IS NULL OR url LIKE '%/click%' "
-        "THEN coalesce(excluded.url, url) ELSE url END, "
-        "title = CASE WHEN title = '' THEN excluded.title ELSE title END, "
-        "norm = CASE WHEN norm = '' THEN excluded.norm ELSE norm END, "
-        "seen = max(seen, excluded.seen)",
-        (key, hit.doi, hit.url, hit.title, normed, sender, seen),
-    )
-
-
-def harvest(mbox: Path, db: sqlite3.Connection) -> None:
-    db.executescript(SCHEMA)
-    db.execute("DELETE FROM messages")
-    for count, msg in enumerate(iter_mbox(mbox), start=1):
-        if count % 50_000 == 0:
-            db.commit()
-            logger.info("%d messages read", count)
-        if expunged(msg):
-            continue
-        sender, hits = parse_message(msg)
-        if hits is None:
-            continue
-        db.execute(
-            "INSERT INTO messages VALUES (?, ?, ?)",
-            (str(msg.get("message-id", "")).strip(), sender, len(hits)),
-        )
-        seen = sent_date(msg)
-        for hit in hits:
-            record(db, hit, sender, seen)
-    db.commit()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -385,7 +303,7 @@ def follow_redirector(url: str) -> str | None:
             location = err.headers.get("Location")
             if err.code not in (301, 302, 303, 307, 308) or not location:
                 return None
-        except (OSError, ValueError) as err:
+        except (OSError, ValueError, http.client.HTTPException) as err:
             logger.debug("redirect failed: %s", err)
             return None
         url = urllib.parse.urljoin(url, location)
@@ -394,132 +312,3 @@ def follow_redirector(url: str) -> str | None:
         if not REDIRECTOR_RE.match(url):
             return url
     return None
-
-
-def resolve(db: sqlite3.Connection, workers: int = 4) -> None:
-    """Replace every click-tracking URL in the ledger with the real one."""
-    rows = db.execute(
-        "SELECT key, url FROM papers WHERE doi IS NULL AND url LIKE '%/click%'"
-    ).fetchall()
-    pending = [(key, url) for key, url in rows if REDIRECTOR_RE.match(url)]
-    logger.info("resolving %d tracking links", len(pending))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        targets = pool.map(follow_redirector, (url for _, url in pending))
-        for count, ((key, _), target) in enumerate(zip(pending, targets, strict=True), start=1):
-            if target:
-                url = clean_url(target)
-                db.execute(
-                    "UPDATE papers SET url = ?, doi = ? WHERE key = ?",
-                    (url, url_doi(url), key),
-                )
-            if count % 200 == 0:
-                db.commit()
-                logger.info("%d links followed", count)
-    db.commit()
-
-
-def library_keys(library_db: Path) -> tuple[set[str], set[str]]:
-    """DOIs and normalised titles the library already holds, read-only."""
-    conn = sqlite3.connect(library_db.resolve().as_uri() + "?mode=ro", uri=True)
-    try:
-        dois: set[str] = set()
-        titles: set[str] = set()
-        for doi, title in conn.execute("SELECT doi, title FROM papers"):
-            if doi:
-                dois.add(doi.strip().lower())
-            if len(normed := norm(title or "")) >= 30:
-                titles.add(normed)
-        return dois, titles
-    finally:
-        conn.close()
-
-
-def write_batches(out: Path, stem: str, lines: list[str], size: int) -> None:
-    for stale in out.glob(f"{stem}_*.txt"):
-        stale.unlink()
-    for number, start in enumerate(range(0, len(lines), size), start=1):
-        chunk = lines[start : start + size]
-        (out / f"{stem}_{number:03d}.txt").write_text("\n".join(chunk) + "\n", "utf-8")
-
-
-def export(db: sqlite3.Connection, library_db: Path, out: Path, size: int) -> None:
-    have_dois, have_titles = library_keys(library_db)
-    doi_titles = {
-        r[0] for r in db.execute("SELECT norm FROM papers WHERE doi IS NOT NULL")
-        if len(r[0]) >= 30
-    }
-    dois: dict[str, None] = {}
-    urls: dict[str, None] = {}
-    unusable: list[str] = []
-    held = 0
-    query = "SELECT doi, url, title, norm FROM papers ORDER BY seen DESC, key"
-    for doi, url, title, normed in db.execute(query):
-        if (doi and doi in have_dois) or normed in have_titles:
-            held += 1
-        elif doi:
-            dois[doi] = None
-        elif normed in doi_titles:
-            continue  # the same paper is already listed by DOI
-        elif url and not REDIRECTOR_RE.match(url):
-            urls[url] = None
-        else:
-            unusable.append(title)
-    write_batches(out, "dois", list(dois), size)
-    write_batches(out, "urls", list(urls), size)
-    (out / "no_link.txt").write_text("".join(t + "\n" for t in unusable), "utf-8")
-    logger.info(
-        "new: %d DOIs, %d URLs, %d with no link; %d already in the library",
-        len(dois), len(urls), len(unusable), held,
-    )
-
-
-def report(db: sqlite3.Connection) -> None:
-    logger.info("sender: emails, emails with no paper found, papers listed")
-    for sender, total, empty, found in db.execute(
-        "SELECT sender, count(*), sum(papers = 0), sum(papers) FROM messages "
-        "GROUP BY sender ORDER BY count(*) DESC"
-    ):
-        logger.info("  %s: %d, %d, %d", sender, total, empty, found)
-
-
-def default_library_db() -> Path:
-    return Path(os.environ["LOCALAPPDATA"]) / "PaperBase" / "PaperBase" / "paperbase.db"
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--mbox", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--library-db", type=Path, default=None)
-    parser.add_argument("--batch", type=int, default=5000, help="lines per list file")
-    parser.add_argument("--export-only", action="store_true", help="reuse harvest.db")
-    args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-
-    library_db = args.library_db or default_library_db()
-    if not library_db.is_file():
-        parser.error(f"library database not found: {library_db}")
-    if args.batch < 1:
-        parser.error("--batch must be at least 1")
-    args.out.mkdir(parents=True, exist_ok=True)
-    ledger = args.out / "harvest.db"
-    if not args.export_only:
-        if not args.mbox.is_file():
-            parser.error(f"mbox not found: {args.mbox}")
-    elif not ledger.is_file():
-        parser.error(f"no ledger to export: {ledger}")
-
-    db = sqlite3.connect(ledger)
-    try:
-        if not args.export_only:
-            harvest(args.mbox, db)
-        resolve(db)
-        report(db)
-        export(db, library_db, args.out, args.batch)
-    finally:
-        db.close()
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

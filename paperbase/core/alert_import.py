@@ -53,6 +53,7 @@ class AlertImportController(QObject):
     batch_progress = pyqtSignal(int, int)    # done, total within the current batch
     state_changed  = pyqtSignal(str)         # one line for the window's state label
     log_message    = pyqtSignal(str)
+    database_failed = pyqtSignal(str)        # forwarded from the worker; fatal to the app
     finished       = pyqtSignal()
 
     def __init__(
@@ -82,6 +83,8 @@ class AlertImportController(QObject):
         self._limiter: RateLimiter | None = None
         self._results: dict[str, tuple[str, str]] = {}
         self._refused = False
+        self._batch_fault: str | None = None   # run_failed or database_failed this batch
+        self._sleep_state = ""
         self._running = False
         self._paused = False
         self._stopping = False
@@ -126,7 +129,10 @@ class AlertImportController(QObject):
         if self._worker is not None:
             self._worker.request_resume()
             self.state_changed.emit("Importing")
-        elif not self._wake_timer.isActive():
+        elif self._wake_timer.isActive():
+            # Still asleep on the day's budget: say so again, since pause() replaced it.
+            self.state_changed.emit(self._sleep_state)
+        else:
             self._next()
 
     def stop(self) -> None:
@@ -146,7 +152,11 @@ class AlertImportController(QObject):
             return
         self.stop()
         if self._worker is not None:
-            self._worker.wait(timeout_ms)
+            if not self._worker.wait(timeout_ms):
+                # _finish closes the ledger below; _on_batch_done, should the worker end
+                # later, finds the run over and settles nothing, so the batch stays pending.
+                logger.warning("Alert import batch still running after %d ms at exit",
+                               timeout_ms)
             # Deliver the worker's queued signals, including finished, so the batch's
             # outcomes reach the ledger before it closes.
             QCoreApplication.sendPostedEvents()
@@ -169,10 +179,11 @@ class AlertImportController(QObject):
         if left <= 0:
             wake = next_wake(now)
             self._wake_timer.start(max(int((wake - now).total_seconds() * 1000), 1000))
-            self.state_changed.emit(
+            self._sleep_state = (
                 "Sleeping on Unpaywall's daily limit until "
                 f"{wake.astimezone().strftime('%H:%M')}"
             )
+            self.state_changed.emit(self._sleep_state)
             return
         mode, items = self._ledger.next_chunk(min(CHUNK_SIZE, left))
         if not items:
@@ -189,6 +200,7 @@ class AlertImportController(QObject):
         settings = self._settings
         self._results = {}
         self._refused = False
+        self._batch_fault = None
         self._yielding = False
         self._limiter = RateLimiter()
         worker = self._worker_factory(
@@ -207,6 +219,8 @@ class AlertImportController(QObject):
         worker.item_finished.connect(self._on_item_finished)
         worker.item_failed.connect(self._on_item_failed)
         worker.progress.connect(self._on_worker_progress)
+        worker.run_failed.connect(self._on_run_failed)
+        worker.database_failed.connect(self._on_database_failed)
         # The thread's own finished, not finished_all, which an exception escaping the
         # worker would never send.
         worker.finished.connect(self._on_batch_done)
@@ -231,11 +245,30 @@ class AlertImportController(QObject):
     ) -> None:
         self.batch_progress.emit(done, total)
 
+    def _on_run_failed(self, reason: str) -> None:
+        self._batch_fault = reason
+        self.log_message.emit(f"The import batch stopped on an error: {reason}")
+
+    def _on_database_failed(self, reason: str) -> None:
+        self._batch_fault = reason
+        self.database_failed.emit(reason)
+
     def _on_batch_done(self) -> None:
         worker = self._worker
         self._worker = None
         if worker is not None:
             worker.deleteLater()
+        if not self._running:
+            # shutdown() gave up waiting and closed the ledger: nothing is settled, so
+            # the batch's items stay pending for the next run.
+            return
+        if self._batch_fault is not None:
+            # The worker stopped part-way (a failed index commit, or a database fault),
+            # so what it reported may not be durable. Settle nothing and stop: the items
+            # stay pending, and any that did land are found as duplicates next run.
+            self._gate.release(GATE_OWNER)
+            self._finish("Halted: the import batch failed; see the log")
+            return
         now = self._clock()
         day = now.date().isoformat()
         calls = self._limiter.unpaywall_calls if self._limiter else 0

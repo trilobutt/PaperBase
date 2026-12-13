@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "paperbase"
 version = "0.1.0"
-requires-python = ">=3.11"
+requires-python = "==3.12.*"
 dependencies = [
     "PyQt6>=6.6",
     "tantivy>=0.22",
@@ -19,6 +19,7 @@ dependencies = [
     "numpy>=1.26",
     "sentence-transformers>=3.0",
     "yake>=0.7",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.optional-dependencies]
