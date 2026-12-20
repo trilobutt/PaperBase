@@ -135,7 +135,7 @@ class CategorizationDialog(QDialog):
 
         self._reset_btn = QPushButton("Rebuild vectors")
         self._reset_btn.setToolTip(
-            "Discard the stored vectors so the next run embeds every paper from scratch"
+            "Discard the stored vectors so the next run embeds every unfiled paper from scratch"
         )
         self._reset_btn.clicked.connect(self._rebuild_vectors)
 
@@ -159,14 +159,15 @@ class CategorizationDialog(QDialog):
                 "Nothing to assign yet. Add a taxonomy file, a "
                 "taxa.txt beside it, or categories in Settings, then press Start."
             )
-        paper_ids = self._db.get_all_paper_ids()
+        paper_ids = self._db.get_unfiled_paper_ids()
         if not paper_ids:
-            return "The library is empty, so there is nothing to categorise yet."
+            return "Every paper is already in a collection, so there is nothing to categorise."
         pending = len(self._store.missing(paper_ids))
         if pending == 0:
             return (
-                "Every paper already has a stored vector, so a run skips stage 1 and goes "
-                "straight to assigning collections, taxa, and tags."
+                f"All {len(paper_ids):,} papers in no collection already have a stored "
+                "vector, so a run skips stage 1 and goes straight to assigning collections, "
+                "taxa, and tags."
             )
         return (
             f"Two stages: embedding the {pending:,} papers without a stored vector takes "
@@ -244,13 +245,13 @@ class CategorizationDialog(QDialog):
             )
             return
 
-        paper_count = len(self._db.get_all_paper_ids())
+        paper_count = len(self._db.get_unfiled_paper_ids())
         cost = _duration(paper_count / _EMBED_PAPERS_PER_SECOND)
         answer = QMessageBox.question(
             self,
             "Rebuild vectors",
             f"Discard the {stored:,} stored paper vectors?\n\n"
-            f"The next run reads all {paper_count:,} papers again to rebuild them, which "
+            f"The next run reads the {paper_count:,} papers in no collection again, which "
             f"takes {cost}. Collections and tags already assigned are left as they are.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,

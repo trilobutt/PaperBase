@@ -439,6 +439,14 @@ class Database:
         rows = conn.execute("SELECT id FROM papers ORDER BY id").fetchall()
         return [r["id"] for r in rows]
 
+    def get_unfiled_paper_ids(self) -> list[int]:
+        """Ids of the papers in no collection, the only ones a categorisation run touches."""
+        conn = self._conn_required()
+        rows = conn.execute(
+            "SELECT id FROM papers WHERE json_array_length(collection_ids) = 0 ORDER BY id"
+        ).fetchall()
+        return [r["id"] for r in rows]
+
     def get_all_file_paths(self) -> list[str]:
         conn = self._conn_required()
         rows = conn.execute("SELECT file_path FROM papers").fetchall()

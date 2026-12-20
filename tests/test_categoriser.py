@@ -195,36 +195,44 @@ def test_worker_second_run_embeds_nothing(fake_model, db, store_path) -> None:
     assert len(store) == 20
 
 
-def test_worker_merges_never_replaces(fake_model, db, store_path) -> None:
+def test_worker_leaves_filed_papers_alone(fake_model, db, store_path) -> None:
     cat = EmbeddingCategoriser()
     labels = [Label(name="Topic A"), Label(name="Topic B")]
-    cat.update_settings(categories=[], threshold=-1.0, tag_count=5, labels=labels)
+    cat.update_settings(categories=[], threshold=-1.0, tag_count=5, labels=labels, taxa=TAXA)
 
     manual_collection_id = db.insert_collection(
         Collection(id=None, name="My Manual Collection", parent_id=None)
     )
-    paper = make_paper(
-        title="Paper with manual tags",
+    filed = make_paper(
+        title="Spiders of Chile",
         abstract=ABSTRACT_TEXT,
         tags=["mine"],
         collection_ids=[manual_collection_id],
     )
-    paper.id = db.insert_paper(paper)
+    filed.id = db.insert_paper(filed)
+    unfiled = make_paper(title="Spiders of Peru", abstract=ABSTRACT_TEXT, tags=["mine"])
+    unfiled.id = db.insert_paper(unfiled)
 
     store = VectorStore(store_path)
     store.open()
 
-    worker = CategorizationWorker(db, cat, store)
-    worker.run()
+    CategorizationWorker(db, cat, store).run()
 
-    updated = db.get_paper(paper.id)
-    assert updated is not None
-    assert "mine" in updated.tags
-    assert manual_collection_id in updated.collection_ids
-    # A label match (threshold=-1.0 always matches) must add a collection on top of the
-    # manual one, never replace it.
-    assert len(updated.collection_ids) > 1
+    kept = db.get_paper(filed.id)
+    assert kept is not None
+    assert kept.collection_ids == [manual_collection_id]
+    assert kept.tags == ["mine"]
+    assert kept.taxa == []
+    assert not store.has(filed.id)
 
+    # The unfiled paper is embedded and filed (threshold=-1.0 always matches), and its own
+    # tags are merged onto, never replaced.
+    done = db.get_paper(unfiled.id)
+    assert done is not None
+    assert store.has(unfiled.id)
+    assert done.collection_ids
+    assert "mine" in done.tags
+    assert done.taxa == ["Araneae"]
 
 def test_worker_without_model_still_tags(monkeypatch, db, store_path) -> None:
     def _raise_import_error(name):

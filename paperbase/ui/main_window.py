@@ -10,12 +10,11 @@ from PyQt6.QtWidgets import (
     QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
-from paperbase.core.categoriser import EmbeddingCategoriser
+from paperbase.core.categoriser import EmbeddingCategoriser, configure_categoriser
 from paperbase.core.db import Database
 from paperbase.core.import_gate import ImportGate
 from paperbase.core.indexer import Indexer
-from paperbase.core.taxa import TaxonTree, load_taxa
-from paperbase.core.taxonomy import TaxonomyError, load_taxonomy
+from paperbase.core.taxa import TaxonTree
 from paperbase.core.vectors import VectorStore
 from paperbase.models.paper import Paper
 from paperbase.ui import theme
@@ -87,23 +86,7 @@ class MainWindow(QMainWindow):
     def _apply_categoriser_settings(self) -> None:
         """Push settings plus the taxonomy and taxa files onto the categoriser. One place,
         two callers."""
-        try:
-            labels = load_taxonomy(self._settings.taxonomy_file())
-        except TaxonomyError as e:
-            logger.warning("Taxonomy could not be read: %s", e)
-            labels = []
-        try:
-            self._taxa = load_taxa(self._settings.taxa_file())
-        except TaxonomyError as e:
-            logger.warning("Taxon tree could not be read: %s", e)
-            self._taxa = TaxonTree([])
-        self._categoriser.update_settings(
-            categories=self._settings.categories,
-            threshold=self._settings.category_threshold,
-            tag_count=self._settings.tag_count,
-            labels=labels,
-            taxa=self._taxa,
-        )
+        self._taxa = configure_categoriser(self._categoriser, self._settings)
 
     def _build_ui(self) -> None:
         """Three rows of floating glass on a painted canvas: commands, work, status.

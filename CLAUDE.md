@@ -60,6 +60,9 @@ py -3.12 tools/probe_gmail_alerts.py
 py -3.12 tools/bench_network.py          # live Crossref; ~110ms/DOI pooled
 py -3.12 tools/bench_import.py --papers 60   # network stubbed; ~76ms/paper
 
+# Categorise the unfiled papers headless, as the Categorise button does (PaperBase closed; resumable)
+py -3.12 tools/categorise.py
+
 # Draft a taxonomy from the library's tags and keywords (read-only; refuses to overwrite)
 py -3.12 tools/seed_taxonomy.py --db <paperbase.db> --out <library_root>/taxonomy.txt
 
@@ -518,11 +521,12 @@ written one flush at a time (`_append_state(items: list[str])`, one file open pe
   with `no kernel image is available for execution on the device`. Embedding a
   150,000-paper library (title plus abstract, one vector each) is roughly an hour on 4 to 6
   cores, so the CPU build is sufficient for everything here.
-- Retroactive batch: `CategorizationWorker(QThread)` runs two stages. `embedding` encodes the
-  papers the vector store lacks (the store's id map is the resume record; there is no separate
-  state file), and `assigning` runs `assign.labels_above` over `store.matrix()` in one pass plus
-  YAKE and the taxon matcher per paper, re-run in full every time because it is idempotent and
-  takes minutes. With no model it skips `embedding` and still tags. Without a loaded model
+- Retroactive batch: `CategorizationWorker(QThread)` runs two stages over the papers in no
+  collection (`Database.get_unfiled_paper_ids`) and never reads, embeds or writes a filed
+  one, so an edit to the taxonomy or taxa file reaches only papers still unfiled. `embedding`
+  encodes the unfiled papers the vector store lacks (the store's id map is the resume record;
+  there is no separate state file), and `assigning` runs `assign.labels_above` over
+  `store.matrix()` in one pass plus YAKE and the taxon matcher per unfiled paper. With no model it skips `embedding` and still tags. Without a loaded model
   `ImportWorker` still applies keyword tags and taxa; collections wait for this run.
 - `core/llm.py` is dead code — do not import it.
 

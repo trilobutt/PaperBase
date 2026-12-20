@@ -16,7 +16,7 @@ import logging
 import sqlite3
 import threading
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -24,11 +24,14 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from paperbase.core.assign import labels_above
 from paperbase.core.db import Database
 from paperbase.core.keywords import extract_keywords
-from paperbase.core.taxa import TaxonTree
-from paperbase.core.taxonomy import Label
+from paperbase.core.taxa import TaxonTree, load_taxa
+from paperbase.core.taxonomy import Label, TaxonomyError, load_taxonomy
 from paperbase.core.vectors import VectorStore
 from paperbase.models.collection import Collection
 from paperbase.models.paper import Paper
+
+if TYPE_CHECKING:
+    from paperbase.ui.settings_dialog import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -358,16 +361,44 @@ def most_specific_labels(indices: list[int], labels: list[Label]) -> list[int]:
     ]
 
 
+def configure_categoriser(categoriser: "EmbeddingCategoriser", settings: "Settings") -> TaxonTree:
+    """Push settings plus the taxonomy and taxa files onto `categoriser`; return the taxon tree.
+
+    The window and tools/categorise.py both configure through this, so a headless run
+    assigns exactly what the Categorise button would. An unreadable file is logged and
+    treated as empty, since the window calls this during construction.
+    """
+    try:
+        labels = load_taxonomy(settings.taxonomy_file())
+    except TaxonomyError as e:
+        logger.warning("Taxonomy could not be read: %s", e)
+        labels = []
+    try:
+        taxa = load_taxa(settings.taxa_file())
+    except TaxonomyError as e:
+        logger.warning("Taxon tree could not be read: %s", e)
+        taxa = TaxonTree([])
+    categoriser.update_settings(
+        categories=settings.categories,
+        threshold=settings.category_threshold,
+        tag_count=settings.tag_count,
+        labels=labels,
+        taxa=taxa,
+    )
+    return taxa
+
+
 class CategorizationWorker(QThread):
     """
-    Retroactive categorisation worker, run in two stages.
+    Retroactive categorisation worker, run in two stages over the papers in no collection.
 
-    Stage "embedding" encodes every paper the vector store does not already hold and
-    persists the vectors; stage "assigning" derives collection and tag assignments from
-    those vectors and merges them (never replaces) onto each paper's existing
-    collection_ids and tags, and replaces each paper's taxa unless they are locked. The
-    vector store's id map is the resume record for the expensive stage, so no separate
-    state file is written or read.
+    A paper already filed, by an earlier run or by hand, is never read, embedded or written,
+    so an edit to the taxonomy or taxa file reaches only papers that are still unfiled.
+    Stage "embedding" encodes every unfiled paper the vector store does not already hold
+    and persists the vectors; stage "assigning" derives collection and tag assignments from
+    those vectors and merges them (never replaces) onto each paper's tags, and replaces
+    each paper's taxa unless they are locked. The vector store's id map is the resume
+    record for the expensive stage, so no separate state file is written or read.
     """
 
     progress = pyqtSignal(int, int)   # done, total
@@ -417,11 +448,12 @@ class CategorizationWorker(QThread):
             f"{len(self._categoriser.taxa):,} taxa loaded."
         )
 
-        all_ids = self._db.get_all_paper_ids()
+        unfiled = self._db.get_unfiled_paper_ids()
+        self.log_message.emit(f"{len(unfiled):,} papers are in no collection yet.")
         embedded = 0
 
         self.stage_changed.emit("embedding")
-        todo = self._store.missing(all_ids)
+        todo = self._store.missing(unfiled)
         if todo and self._categoriser.is_loaded:
             embedded = self._run_embedding_stage(todo)
         elif todo:
@@ -434,7 +466,7 @@ class CategorizationWorker(QThread):
             return
 
         self.stage_changed.emit("assigning")
-        updated = self._run_assigning_stage(all_ids)
+        updated = self._run_assigning_stage(unfiled)
 
         self.stage_changed.emit("done")
         summary = f"{embedded:,} papers embedded, {updated:,} papers updated."
@@ -493,8 +525,8 @@ class CategorizationWorker(QThread):
 
         return embedded
 
-    def _run_assigning_stage(self, all_ids: list[int]) -> int:
-        """Merge collections and keyword tags onto every paper, and replace its taxa.
+    def _run_assigning_stage(self, paper_ids: list[int]) -> int:
+        """Merge collections and keyword tags onto each paper in `paper_ids`, and replace its taxa.
 
         Collections and tags are merged, never replaced. Taxa are recomputed from the
         current taxon tree and replace the stored ones, so an edited taxa.txt leaves no
@@ -514,7 +546,7 @@ class CategorizationWorker(QThread):
         if labels and label_matrix is not None and len(label_matrix) == len(labels):
             assignments = labels_above(matrix, label_matrix, self._categoriser.threshold)
 
-        total = len(all_ids)
+        total = len(paper_ids)
         done = 0
         updated = 0
         self.progress.emit(done, total)
@@ -525,7 +557,7 @@ class CategorizationWorker(QThread):
             while self._pause_requested:
                 time.sleep(0.2)
 
-            chunk = all_ids[start : start + self._CHUNK]
+            chunk = paper_ids[start : start + self._CHUNK]
             papers = self._db.get_papers_by_ids(chunk)
 
             # First pass: work out what each paper matched, with no DB writes yet, so
